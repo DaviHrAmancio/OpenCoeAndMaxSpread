@@ -1,0 +1,25 @@
+"""Seções futuras do relatório institucional quantitativo."""
+
+SECTIONS = [
+    "Capa institucional",
+    "Sumário automático",
+    "Dashboard executivo",
+    "Identificação da operação",
+    "Alocação de caixa",
+    "Estrutura de opções",
+    "Black-Scholes",
+    "Monte Carlo",
+    "Regime Quant / Markov Stress",
+    "LSM",
+    "Volatilidade",
+    "Curva de volatilidade",
+    "Smile / Skew / Convexidade",
+    "Break-even",
+    "Payoffs",
+    "Comparativos CDI/IPCA",
+    "Diagnóstico quantitativo",
+    "Auditoria técnica",
+    "Manual de interpretação",
+    "Glossário técnico",
+    "Conclusão executiva",
+]
