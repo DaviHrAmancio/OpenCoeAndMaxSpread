@@ -10,14 +10,13 @@ try:
 except Exception:
     LOTE_PADRAO_OPCOES = 100
 from core.financial_engine import FinancialEngine
-from core.market_data import BrapiClient
 
 class AppState:
     """Armazena toda configuração e dados entre abas."""
 
     # ── Constante global de taxa livre de risco (usada em TODAS as abas) ──
     # Referencia a constante global do módulo para garantir consistência
-    TAXA_LIVRE_RISCO_DEFAULT: float = TAXA_LIVRE_RISCO_GLOBAL   # 14.4% a.a.
+    TAXA_LIVRE_RISCO_DEFAULT: float = TAXA_LIVRE_RISCO_GLOBAL   # 0 até a carga obrigatória do BCB
 
     def __init__(self):
         # Configuração
@@ -44,15 +43,14 @@ class AppState:
         self.vol_hv21: float    = 0.0
         self.jpm_vols: dict     = {}
 
-        # CDI — default 14.50% a.a. (valor de mercado mai/2026)
-        _CDI_DEFAULT = 0.1450
-        self.cdi_aa: float      = _CDI_DEFAULT
-        self.cdi_diario: float  = BrapiClient.cdi_diario_from_anual(_CDI_DEFAULT)
-        self.cdi_mensal: float  = BrapiClient.cdi_mensal_from_anual(_CDI_DEFAULT)
-
-        # IPCA — default 0.67% am / ~4.86% a.a. (IBGE mai/2026)
-        self.ipca_mensal: float = 0.0067
-        self.ipca_aa: float     = 0.0486
+        # Benchmarks obrigatórios: nenhum número hardcoded é usado antes do BCB.
+        self.cdi_aa: float | None = None
+        self.cdi_diario: float | None = None
+        self.cdi_mensal: float | None = None
+        self.ipca_mensal: float | None = None
+        self.ipca_aa: float | None = None
+        self.market_data_ready: bool = False
+        self.market_data_error: str = ""
 
         # Pernas de opções
         self.legs: list         = []

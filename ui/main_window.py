@@ -6,6 +6,7 @@ mas agora consome motores, estado e helpers modularizados.
 
 from datetime import date, datetime, timedelta
 from pathlib import Path
+import hashlib
 import io
 import json
 import os
@@ -13,6 +14,7 @@ import tempfile
 import textwrap
 import threading
 import warnings
+from time import time_ns
 
 warnings.filterwarnings("ignore")
 
@@ -38,11 +40,12 @@ try:
 except ImportError:
     _REPORTLAB_OK = False
 
-from config.settings import TAXA_LIVRE_RISCO_GLOBAL, STRUCTURER_NAME
+from config.settings import STRUCTURER_NAME
 from core.financial_engine import FinancialEngine
-from core.market_data import BrapiClient
+from core.market_data import BrapiClient, MarketDataUnavailableError
 from core.app_state import AppState
 from core.markov_engine import MarkovRegimeEngine
+from core.execution_guard import DuplicateEventGuard, ExecutionCounter
 from ui.theme import P
 from ui.helpers import (
     lbl, h1, h2, caption, entry, card, section, btn, btn_sm,
@@ -66,6 +69,11 @@ class AppMain(ctk.CTk):
         self.app = AppState()
         style_treeview()
         self._mesa_frame_ref = None
+        self._ui_event_guard = DuplicateEventGuard(dedupe_window_seconds=0.75)
+        self._mc_repro_fingerprints = {}
+        self._market_load_lock = threading.Lock()
+        self._market_load_inflight = False
+        self._market_error_shown = False
 
         self._build_header()
         self._content = ctk.CTkFrame(self, fg_color=P["bg"])
@@ -194,7 +202,7 @@ class AppMain(ctk.CTk):
         campos_caixa = [
             ("Caixa Total Disponível (R$)", "cfg_caixa_total", "10100"),
             ("% Alocado em Prefixado (caixa)", "cfg_pct_caixa", "98"),
-            ("Taxa Livre Risco / Prefixada (% a.a.)",     "cfg_taxa",       "14.4"),
+            ("Taxa Livre Risco / Prefixada (% a.a.)",     "cfg_taxa",       ""),
             ("Retorno Alvo CDI (% do CDI)",  "cfg_pct_cdi",    "100"),
         ]
         for i, (lb, attr, default) in enumerate(campos_caixa):
@@ -316,8 +324,12 @@ class AppMain(ctk.CTk):
 
         # Botão confirmar
         divider(box_deriv).grid(row=10, column=0, sticky="ew", padx=16, pady=8)
-        btn(box_deriv, "✅  Confirmar Configuração e Ir para Ativo",
-            self._confirmar_config, P["success"], P["green"], "#000").grid(
+        self._confirm_config_btn = btn(
+            box_deriv, "⏳  Carregando CDI/IPCA...",
+            self._confirmar_config, P["success"], P["green"], "#000"
+        )
+        self._confirm_config_btn.configure(state="disabled")
+        self._confirm_config_btn.grid(
             row=11, column=0, padx=16, pady=(0, 16), sticky="ew")
 
         # Bind auto-preview
@@ -331,7 +343,7 @@ class AppMain(ctk.CTk):
 
         # CDI/feriados assíncronos: agendados após o mainloop iniciar para evitar
         # RuntimeError "main thread is not in main loop" no Tkinter.
-        self.after(200, lambda: threading.Thread(target=self._load_cdi, daemon=True).start())
+        self.after(200, self._request_market_data)
         self.after(250, lambda: threading.Thread(target=self._load_feriados_b3, daemon=True).start())
 
     def _toggle_derivativo(self):
@@ -347,56 +359,111 @@ class AppMain(ctk.CTk):
         except Exception:
             pass  # sem feriados → usa apenas fim de semana
 
-    def _load_cdi(self):
+    def _request_market_data(self, *, force_refresh: bool = False):
+        """Agenda uma única carga de CDI/IPCA por vez."""
+        with self._market_load_lock:
+            if self._market_load_inflight:
+                print("[DUPLICATE GUARD] carga CDI/IPCA já está em andamento")
+                return
+            if self.app.market_data_ready and not force_refresh:
+                print("[MARKET DATA] estado já carregado; nenhuma nova chamada HTTP")
+                return
+            self._market_load_inflight = True
+
+        threading.Thread(
+            target=self._load_cdi, kwargs={"force_refresh": force_refresh}, daemon=True
+        ).start()
+
+    def _load_cdi(self, *, force_refresh: bool = False):
+        """Carrega benchmarks obrigatórios e atualiza a UI sem fallback numérico."""
         try:
-            cdi = self.brapi.get_cdi_diario()
-            self.app.cdi_aa     = cdi
+            cdi = self.brapi.get_cdi_diario(force_refresh=force_refresh)
+            ipca_m, ipca_a = self.brapi.get_ipca_mensal(force_refresh=force_refresh)
+
+            self.app.cdi_aa = cdi
             self.app.cdi_diario = BrapiClient.cdi_diario_from_anual(cdi)
             self.app.cdi_mensal = BrapiClient.cdi_mensal_from_anual(cdi)
+            self.app.ipca_mensal = ipca_m
+            self.app.ipca_aa = ipca_a
+            self.app.market_data_ready = True
+            self.app.market_data_error = ""
+
             cdi_d = self.app.cdi_diario * 100
             cdi_m = self.app.cdi_mensal * 100
             cdi_a = cdi * 100
+            ts = BrapiClient._cdi_timestamp or datetime.now().strftime("%d/%m/%Y")
+            alerta = (
+                f"CDI D+0: {cdi_d:.6f}% a.d. | {cdi_m:.4f}% a.m. | "
+                f"{cdi_a:.2f}% a.a. | série 4389: {ts}"
+            )
+            hdr_txt = f"CDI {cdi_a:.2f}% a.a. (BCB 4389: {ts})"
 
-            # Alerta se CDI fora da faixa normal brasileira (1%-20%)
-            ts = BrapiClient._cdi_timestamp or datetime.now().strftime("%d/%m %H:%M")
-            if cdi_a < 1.0:
-                alerta = f"🔴 CDI ANORMAL: {cdi_a:.4f}% — verifique API BCB"
-                hdr_txt = f"🔴 CDI {cdi_a:.4f}% a.a. (ANORMAL)"
-                hdr_color = P["red"]
-            elif cdi_a > 20.0:
-                alerta = f"🟡 CDI alto: {cdi_a:.2f}% a.a. — confirmar"
-                hdr_txt = f"🟡 CDI {cdi_a:.2f}% a.a. (atualizado: {ts})"
-                hdr_color = P["yellow"]
-            else:
-                alerta = f"CDI D+0: {cdi_d:.6f}% a.d. | {cdi_m:.4f}% a.m. | {cdi_a:.2f}% a.a."
-                hdr_txt = f"CDI {cdi_a:.2f}% a.a. (atualizado: {ts})"
-                hdr_color = P["green"]
+            def apply_success():
+                self._cfg_lbl_cdi.configure(text=alerta, text_color=P["green"])
+                self._lbl_cdi_hdr.configure(text=hdr_txt, text_color=P["green"])
+                self._confirm_config_btn.configure(
+                    state="normal", text="✅  Confirmar Configuração e Ir para Ativo",
+                    command=self._confirmar_config, fg_color=P["success"]
+                )
+                self._market_error_shown = False
+                # O CDI atual vira o valor inicial das taxas; o usuário ainda pode editar.
+                self._set_rate_fields(cdi_a)
+                self._atualizar_preview()
 
-            # Carregar IPCA em paralelo (não bloquear)
+            self.after(0, apply_success)
+        except Exception as ex:
+            self.app.market_data_ready = False
+            self.app.market_data_error = str(ex)
+
+            def apply_error():
+                msg = "Não foi possível obter CDI atual — verifique conexão"
+                self._cfg_lbl_cdi.configure(text=f"🔴 {msg}", text_color=P["red"])
+                self._lbl_cdi_hdr.configure(text="🔴 CDI indisponível", text_color=P["red"])
+                self._confirm_config_btn.configure(
+                    state="normal", text="↻  Tentar carregar CDI/IPCA novamente",
+                    command=lambda: self._request_market_data(force_refresh=True),
+                    fg_color=P["red"]
+                )
+                if not self._market_error_shown:
+                    self._market_error_shown = True
+                    messagebox.showerror("Dados BCB obrigatórios", f"{msg}.\n\n{ex}")
+
+            self.after(0, apply_error)
+        finally:
+            with self._market_load_lock:
+                self._market_load_inflight = False
+
+    def _set_rate_fields(self, cdi_percent: float) -> None:
+        """Preenche campos de taxa ainda vazios com o CDI obtido do BCB."""
+        for attr, decimals in (
+            ("cfg_taxa", 2), ("mc_mu", 2), ("an_r", 2),
+            ("am_mu", 2), ("lsm_r", 2), ("est_r", 2),
+        ):
+            widget = getattr(self, attr, None)
+            if widget is None:
+                continue
             try:
-                ipca_m, ipca_a = self.brapi.get_ipca_mensal()
-                self.app.ipca_mensal = ipca_m
-                self.app.ipca_aa     = ipca_a
+                current = widget.get().strip()
+                if not current or current in {"0", "0.0", "0.00", "nan"}:
+                    widget.delete(0, "end")
+                    widget.insert(0, f"{cdi_percent:.{decimals}f}")
             except Exception:
                 pass
+        self.app.taxa_prefixada = cdi_percent / 100.0
 
-            self.after(0, lambda: [
-                self._cfg_lbl_cdi.configure(text=alerta, text_color=hdr_color),
-                self._lbl_cdi_hdr.configure(text=hdr_txt, text_color=hdr_color),
-            ])
-        except Exception as ex:
-            # Fallback: exibe 14.50% com aviso
-            cdi_a_fallback = 14.50
-            self.after(0, lambda: [
-                self._cfg_lbl_cdi.configure(
-                    text=f"⚠️ CDI offline — usando valor de referência {cdi_a_fallback:.2f}% a.a.",
-                    text_color=P["yellow"]),
-                self._lbl_cdi_hdr.configure(
-                    text=f"⚠️ CDI {cdi_a_fallback:.2f}% a.a. (offline)",
-                    text_color=P["yellow"]),
-            ])
+    def _require_market_data(self) -> bool:
+        if self.app.market_data_ready and self.app.cdi_aa is not None:
+            return True
+        messagebox.showerror(
+            "CDI obrigatório",
+            self.app.market_data_error
+            or "Aguarde a atualização do CDI/IPCA pelo BCB antes de calcular."
+        )
+        return False
 
     def _atualizar_preview(self):
+        if not self.app.market_data_ready:
+            return
         try:
             total = float(self.cfg_caixa_total.get().replace(",", "."))
             pct   = float(self.cfg_pct_caixa.get().replace(",", ".")) / 100
@@ -507,6 +574,8 @@ class AppMain(ctk.CTk):
         self._propagar_dados_ativo()
 
     def _confirmar_config(self):
+        if not self._require_market_data():
+            return
         try:
             total = float(self.cfg_caixa_total.get().replace(",", "."))
             pct   = float(self.cfg_pct_caixa.get().replace(",", ".")) / 100
@@ -534,9 +603,7 @@ class AppMain(ctk.CTk):
                 f"Ticker: {self.app.ticker or '(sem derivativo)'}\n"
                 f"CDI alvo: {pct_cdi*100:.0f}% do CDI")
 
-            # Atualizar CDI/IPCA ao confirmar configuração
-            threading.Thread(target=self._load_cdi, daemon=True).start()
-
+            # CDI/IPCA já foram carregados e estão em cache; não repetir o pipeline.
             self.tabs.set("📡  Ativo & Volatilidade")
         except Exception as ex:
             messagebox.showerror("Erro configuração", str(ex))
@@ -810,12 +877,17 @@ class AppMain(ctk.CTk):
         self._vol_cards["spot_val"].configure(text=f"R$ {price:,.2f}")
 
         cdi_a = self.app.cdi_aa
-        self._lbl_cdi_diario.configure(
-            text=f"Diária: {self.app.cdi_diario*100:.6f}% a.d.")
-        self._lbl_cdi_mensal.configure(
-            text=f"Mensal: {self.app.cdi_mensal*100:.4f}% a.m.")
-        self._lbl_cdi_anual.configure(
-            text=f"Anual:  {cdi_a*100:.2f}% a.a.")
+        if self.app.market_data_ready and cdi_a is not None:
+            self._lbl_cdi_diario.configure(
+                text=f"Diária: {self.app.cdi_diario*100:.6f}% a.d.")
+            self._lbl_cdi_mensal.configure(
+                text=f"Mensal: {self.app.cdi_mensal*100:.4f}% a.m.")
+            self._lbl_cdi_anual.configure(
+                text=f"Anual:  {cdi_a*100:.2f}% a.a.")
+        else:
+            self._lbl_cdi_diario.configure(text="CDI indisponível")
+            self._lbl_cdi_mensal.configure(text="CDI indisponível")
+            self._lbl_cdi_anual.configure(text="CDI indisponível")
 
         self._draw_ativo_chart(prices, ewma_s, hist)
         self._propagar_dados_ativo()
@@ -914,11 +986,18 @@ class AppMain(ctk.CTk):
         caption(left, "Nós fixos em 10%, 50% e 90% delta (moneyness proxy).").grid(
             row=1, column=0, sticky="w", padx=16)
 
-        # Status automático
-        self._lagrange_status = lbl(left,
-            "Status: Aguardando Monte Carlo...",
-            size=10, color=P["yellow"])
-        self._lagrange_status.grid(row=2, column=0, sticky="w", padx=16, pady=(2, 4))
+        # Dependência explícita: o aviso precisa existir na UI, não só no console.
+        self._lagrange_banner = ctk.CTkFrame(
+            left, fg_color=P["card2"], border_color=P["yellow"],
+            border_width=1, corner_radius=8
+        )
+        self._lagrange_banner.grid(row=2, column=0, sticky="ew", padx=16, pady=(6, 8))
+        self._lagrange_status = lbl(
+            self._lagrange_banner,
+            "⚠️ Rode o Monte Carlo primeiro para calibrar a curva.",
+            size=11, weight="bold", color=P["yellow"]
+        )
+        self._lagrange_status.pack(fill="x", padx=12, pady=10)
 
         divider(left).grid(row=3, column=0, sticky="ew", padx=16, pady=(4, 12))
 
@@ -1217,12 +1296,14 @@ class AppMain(ctk.CTk):
             try:
                 if "automático" in fonte.lower():
                     self._lagrange_status.configure(
-                        text=f"✅ {fonte} — coerente com o papel",
+                        text=f"✅ {fonte} — curva calibrada",
                         text_color=P["green"])
+                    self._lagrange_banner.configure(border_color=P["green"])
                 else:
                     self._lagrange_status.configure(
-                        text="⚠️ Execute Monte Carlo primeiro para curva automática",
+                        text="⚠️ Rode o Monte Carlo primeiro para calibrar a curva.",
                         text_color=P["yellow"])
+                    self._lagrange_banner.configure(border_color=P["yellow"])
             except Exception:
                 pass
 
@@ -1303,7 +1384,7 @@ class AppMain(ctk.CTk):
         self.est_spot.grid(row=row+1, column=0, sticky="w", padx=16, pady=(0, 4))
 
         caption(left, "Taxa r (% a.a.)").grid(row=row, column=1, sticky="w", padx=16)
-        self.est_r = entry(left, f"{self.app.taxa_prefixada*100:.2f}", 120)
+        self.est_r = entry(left, "", 120)
         self.est_r.grid(row=row+1, column=1, sticky="w", padx=16, pady=(0, 4))
         row += 2
 
@@ -1341,6 +1422,8 @@ class AppMain(ctk.CTk):
 
     def _est_auto_calc_bs(self):
         """Calcula automaticamente o prêmio BS quando tipo ou ação muda na estrutura POF."""
+        if not self.app.market_data_ready:
+            return
         try:
             spot = float(self.est_spot.get()) if self.est_spot.get() else self.app.spot
             strike = float(self.est_strike.get()) if self.est_strike.get() else spot
@@ -1357,6 +1440,8 @@ class AppMain(ctk.CTk):
             pass
 
     def _add_leg(self):
+        if not self._require_market_data():
+            return
         try:
             leg = dict(
                 tipo=self.est_tipo_var.get(), acao=self.est_acao_var.get(),
@@ -1398,6 +1483,8 @@ class AppMain(ctk.CTk):
             w.destroy()
 
     def _draw_payoff(self):
+        if not self._require_market_data():
+            return
         if not self.app.legs:
             return
         try:
@@ -1499,7 +1586,7 @@ class AppMain(ctk.CTk):
 
         mc_fields = [
             ("Preço Inicial S₀",   "mc_s0",    "50.00"),
-            ("Drift μ / Taxa r (% a.a.) — mesma taxa de todas as abas", "mc_mu", f"{TAXA_LIVRE_RISCO_GLOBAL*100:.1f}"),
+            ("Drift μ / Taxa r (% a.a.) — mesma taxa de todas as abas", "mc_mu", ""),
             ("Vol σ (% a.a.)",      "mc_sigma", "30.0"),
             ("Dias Úteis",          "mc_days",  "252"),
             ("Nº Simulações",       "mc_sims",  "5000"),
@@ -1557,6 +1644,17 @@ class AppMain(ctk.CTk):
             self.mc_s0.insert(0, f"{self.app.spot:.2f}")
 
     def _run_mc(self):
+        if not self._require_market_data():
+            return
+        signature = (
+            self.mc_s0.get(), self.mc_mu.get(), self.mc_sigma.get(),
+            self.mc_days.get(), self.mc_sims.get(), self.mc_seed.get(),
+            self.mc_ci_var.get(),
+        )
+        if not self._ui_event_guard.allow("run_mc", signature):
+            return
+        execution_id = f"mc-{time_ns()}"
+        ExecutionCounter.record("mc_pipeline", execution_id, max_calls=1)
         try:
             S0   = float(self.mc_s0.get())
             mu   = float(self.mc_mu.get()) / 100
@@ -1566,8 +1664,25 @@ class AppMain(ctk.CTk):
             seed = int(self.mc_seed.get())
             ci   = int(self.mc_ci_var.get().replace("%", ""))
 
-            paths  = self.eng.monte_carlo(S0, mu, sig, days, sims, seed)
+            paths  = self.eng.monte_carlo(
+                S0, mu, sig, days, sims, seed, execution_id=execution_id
+            )
             finals = paths[:, -1]
+            fingerprint = hashlib.sha256(
+                np.ascontiguousarray(finals).tobytes()
+            ).hexdigest()[:16]
+            repro_key = (S0, mu, sig, days, sims, seed)
+            previous = self._mc_repro_fingerprints.get(repro_key)
+            if previous is not None and previous != fingerprint:
+                raise RuntimeError(
+                    "Falha de reprodutibilidade: mesmos inputs/seed produziram "
+                    f"fingerprints diferentes ({previous} != {fingerprint})"
+                )
+            self._mc_repro_fingerprints[repro_key] = fingerprint
+            print(
+                f"[MC REPRO] seed={seed} fingerprint={fingerprint} "
+                f"status={'MATCH' if previous == fingerprint else 'BASELINE'}"
+            )
             lo, hi = (100 - ci) / 2, 100 - (100 - ci) / 2
 
             self._mc_labels["mean"].configure(text=f"R${np.mean(finals):.2f}")
@@ -1587,7 +1702,7 @@ class AppMain(ctk.CTk):
             try:
                 lagrange_data = self.eng.lagrange_from_mc_full(
                     S0=S0, mu=mu, sigma=sig, du_total=days,
-                    n_sims=sims, seed=seed
+                    n_sims=sims, seed=seed, paths=paths, execution_id=execution_id
                 )
 
                 if lagrange_data:
@@ -1621,9 +1736,10 @@ class AppMain(ctk.CTk):
                         # Atualizar status
                         try:
                             self._lagrange_status.configure(
-                                text="✅ Curva gerada automaticamente (MC) — pronta",
+                                text="✅ Curva calibrada pelo Monte Carlo — pronta para uso.",
                                 text_color=P["green"]
                             )
+                            self._lagrange_banner.configure(border_color=P["green"])
                         except Exception:
                             pass
                     except Exception:
@@ -1651,6 +1767,12 @@ class AppMain(ctk.CTk):
                           f"{'✅' if coh['p90_coherent'] else '❌'}")
                     print(f"Skew OTM: {lagrange_data['skew_otm']*100:+.2f}%")
                     print(f"Skew ITM: {lagrange_data['skew_itm']*100:+.2f}%")
+                    print(
+                        f"Banda: ±{coh['tolerance']}σ | SE quantil={coh['quantile_se']} | "
+                        f"distâncias brutas sem drift: P10={coh['raw_p10_std_distance']}σ, "
+                        f"P90={coh['raw_p90_std_distance']}σ"
+                    )
+                    print(f"Diagnóstico: {coh['diagnosis']}")
                     print(f"Coerência geral: {'✅ OK' if coh['overall_coherent'] else '⚠️ Verificar'}")
                     print("=" * 60)
 
@@ -1864,6 +1986,8 @@ class AppMain(ctk.CTk):
             pass
 
     def _run_markov(self):
+        if not self._require_market_data():
+            return
         try:
             if len(self.app.prices) < 65:
                 messagebox.showwarning(
@@ -2070,7 +2194,7 @@ class AppMain(ctk.CTk):
             ("Spot S₀",          "an_s",   "50.00"),
             ("Strike K",         "an_k",   "52.00"),
             ("Vol σ (%)",         "an_sig", "28.0"),
-            ("Taxa r (% a.a.) — mesma taxa global",  "an_r",   f"{TAXA_LIVRE_RISCO_GLOBAL*100:.1f}"),
+            ("Taxa r (% a.a.) — mesma taxa global",  "an_r",   ""),
             ("Prazo (DU)",        "an_du",  "63"),
         ]
         for i, (lb, attr, default) in enumerate(bs_fields):
@@ -2144,6 +2268,8 @@ class AppMain(ctk.CTk):
             self.an_sig.insert(0, f"{self.app.vol_ewma*100:.2f}")
 
     def _calc_bs(self):
+        if not self._require_market_data():
+            return
         try:
             S   = float(self.an_s.get())
             K   = float(self.an_k.get())
@@ -2168,6 +2294,8 @@ class AppMain(ctk.CTk):
             messagebox.showerror("Erro BS", str(ex))
 
     def _calc_iv(self):
+        if not self._require_market_data():
+            return
         try:
             S   = float(self.an_s.get())
             K   = float(self.an_k.get())
@@ -2261,7 +2389,7 @@ class AppMain(ctk.CTk):
 
         fields = [
             ("S0 modelo", "am_s0", "15.81"),
-            ("Taxa r / drift (% a.a.)", "am_mu", f"{TAXA_LIVRE_RISCO_GLOBAL*100:.2f}"),
+            ("Taxa r / drift (% a.a.)", "am_mu", ""),
             ("Vol σ (% a.a.)", "am_sigma", "43.18"),
             ("Dias úteis modelo", "am_days", str(max(1, getattr(self.app, "du", 1) or 1))),
             ("Nº simulações", "am_sims", "5000"),
@@ -2465,6 +2593,8 @@ class AppMain(ctk.CTk):
         }
 
     def _run_americana(self):
+        if not self._require_market_data():
+            return
         try:
             s = self.app
             if not s.legs:
@@ -2697,8 +2827,8 @@ class AppMain(ctk.CTk):
         for i_r, (cap_txt, attr, default) in enumerate([
             ("Preço Inicial S₀",                                    "lsm_s0",  "50.00"),
             ("Vol σ EWMA (% a.a.)",                                 "lsm_vol", "25.00"),
-            (f"Taxa r livre risco (% a.a.) — global {TAXA_LIVRE_RISCO_GLOBAL*100:.1f}%",
-                                                                    "lsm_r",   f"{TAXA_LIVRE_RISCO_GLOBAL*100:.2f}"),
+            ("Taxa r livre risco (% a.a.) — carregada do BCB",
+                                                                    "lsm_r",   ""),
             ("DU Total Operação (auto)",                             "lsm_du_total", str(self.app.du)),
         ]):
             caption(left, cap_txt).grid(row=13+i_r*2, column=0, sticky="w", padx=16, pady=(4, 0))
@@ -2881,6 +3011,8 @@ class AppMain(ctk.CTk):
 
     # ── Motor principal LSM ───────────────────────────────────────────────
     def _run_lsm(self):
+        if not self._require_market_data():
+            return
         try:
             d_ini  = datetime.strptime(self.lsm_data_ini.get(),  "%Y-%m-%d").date()
             d_hoje = datetime.strptime(self.lsm_data_hoje.get(), "%Y-%m-%d").date()
@@ -3524,9 +3656,8 @@ class AppMain(ctk.CTk):
         self._resumo_text.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 8))
 
     def _gerar_resumo(self):
-        # ── Atualizar CDI e IPCA antes de gerar (non-blocking se já temos valores)
-        threading.Thread(target=self._load_cdi, daemon=True).start()
-
+        if not self._require_market_data():
+            return
         s = self.app
         now = datetime.now().strftime("%d/%m/%Y %H:%M")
         du  = s.du
@@ -3545,7 +3676,7 @@ class AppMain(ctk.CTk):
             cdi_alert = f"  🟡 CDI alto: {s.cdi_aa*100:.2f}% a.a. — confirmar\n"
 
         # ── CDI derivados corrigidos
-        cdi_diario_pct  = s.cdi_diario * 100    # ~0.0537% a.d. para CDI=14.50%
+        cdi_diario_pct  = s.cdi_diario * 100
         cdi_mensal_pct  = s.cdi_mensal * 100    # ~1.14% a.m.
         ts_cdi = BrapiClient._cdi_timestamp or "local"
 
@@ -3635,8 +3766,8 @@ class AppMain(ctk.CTk):
         cdi_reais   = s.caixa_total * cdi_periodo
 
         # ── IPCA no período (usando IPCA mensal real — convenção 21 d.u./mês)
-        ipca_mensal_real = getattr(s, "ipca_mensal", BrapiClient._ipca_mensal_cache)
-        ipca_aa_real     = getattr(s, "ipca_aa",     BrapiClient._ipca_aa_cache)
+        ipca_mensal_real = float(s.ipca_mensal)
+        ipca_aa_real     = float(s.ipca_aa)
         meses_periodo    = du_total_check / 21.0
         ipca_periodo     = (1 + ipca_mensal_real) ** meses_periodo - 1
         ipca_reais       = s.caixa_total * ipca_periodo
@@ -3996,6 +4127,8 @@ class AppMain(ctk.CTk):
     # ══════════════════════════════════════════════════════════════════════
     def _exportar_pdf(self):
         """Exporta o relatorio institucional quantitativo completo."""
+        if not self._require_market_data():
+            return
         if not _REPORTLAB_OK:
             messagebox.showerror(
                 "ReportLab não instalado",

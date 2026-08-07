@@ -7,6 +7,8 @@ import requests
 from scipy.stats import norm
 from scipy.optimize import brentq
 
+from core.execution_guard import ExecutionCounter
+
 class FinancialEngine:
 
     # ── Black-Scholes ──────────────────────────────────────────────────────
@@ -146,10 +148,30 @@ class FinancialEngine:
 
     # ── Monte Carlo ────────────────────────────────────────────────────────
     @staticmethod
-    def monte_carlo(S0, mu, sigma, T_days, n_sims=10000, seed=42):
-        np.random.seed(seed)
+    def monte_carlo(
+        S0, mu, sigma, T_days, n_sims=10000, seed=42, *, execution_id=None
+    ):
+        """Simula caminhos GBM com RNG local e determinístico.
+
+        ``default_rng`` evita interferência do estado global do NumPy. Quando
+        ``execution_id`` é informado, a guarda acusa uma segunda chamada do
+        motor dentro do mesmo evento de UI/pipeline.
+        """
+        if execution_id is not None:
+            ExecutionCounter.record(
+                "monte_carlo", execution_id, max_calls=1
+            )
+
+        T_days = int(T_days)
+        n_sims = int(n_sims)
+        if T_days < 0:
+            raise ValueError("T_days deve ser >= 0")
+        if n_sims <= 0:
+            raise ValueError("n_sims deve ser > 0")
+
+        rng = np.random.default_rng(int(seed))
         dt = 1 / 252
-        Z = np.random.standard_normal((n_sims, T_days))
+        Z = rng.standard_normal((n_sims, T_days))
         log_returns = (mu - 0.5 * sigma**2) * dt + sigma * np.sqrt(dt) * Z
         paths = S0 * np.exp(np.cumsum(log_returns, axis=1))
         return np.hstack([np.full((n_sims, 1), S0), paths])
@@ -334,7 +356,8 @@ class FinancialEngine:
     @staticmethod
     def lagrange_from_mc_full(S0: float, mu: float, sigma: float,
                                du_total: int, n_sims: int = 5000,
-                               seed: int = 42) -> dict:
+                               seed: int = 42, *, paths: np.ndarray | None = None,
+                               execution_id=None) -> dict:
         """
         GERAÇÃO AUTOMÁTICA COMPLETA DA CURVA DE LAGRANGE
         a partir da distribuição de preços finais do Monte Carlo.
@@ -352,8 +375,22 @@ class FinancialEngine:
         if du_total <= 0 or sigma <= 0 or S0 <= 0:
             return None
 
-        # 1. Rodar Monte Carlo
-        paths = FinancialEngine.monte_carlo(S0, mu, sigma, du_total, n_sims, seed)
+        # 1. Consumir os caminhos já gerados pelo pipeline. Só simula aqui
+        # quando a função é usada isoladamente (compatibilidade/headless).
+        if paths is None:
+            paths = FinancialEngine.monte_carlo(
+                S0, mu, sigma, du_total, n_sims, seed, execution_id=execution_id
+            )
+        else:
+            paths = np.asarray(paths, dtype=float)
+            expected_shape = (int(n_sims), int(du_total) + 1)
+            if paths.ndim != 2 or paths.shape != expected_shape:
+                raise ValueError(
+                    f"paths incompatível: recebido {paths.shape}; esperado {expected_shape}"
+                )
+            if not np.allclose(paths[:, 0], float(S0), rtol=0.0, atol=1e-12):
+                raise ValueError("paths não corresponde ao S0 informado")
+
         finals = paths[:, -1]
         log_returns = np.log(finals / S0)
 
@@ -370,9 +407,22 @@ class FinancialEngine:
         # Assimetria dos retornos (skewness)
         skew_log = np.mean(((log_returns - mean_log) / std_log) ** 3) if std_log > 0 else 0
 
-        # 4. Calcular distâncias em desvios-padrão
-        dist_p10_std = abs(np.log(p10 / S0)) / (sigma * np.sqrt(T)) if sigma > 0 and T > 0 else 1.28
-        dist_p90_std = abs(np.log(p90 / S0)) / (sigma * np.sqrt(T)) if sigma > 0 and T > 0 else 1.28
+        # 4. Calcular quantis padronizados corretamente.
+        # Em GBM, ln(S_T/S0) tem média (mu - 0.5*sigma²)T. Comparar a
+        # distância bruta a zero com 1.28 mistura drift com dispersão e gera
+        # falso negativo — especialmente no P90.
+        drift_log = (mu - 0.5 * sigma**2) * T
+        scale_log = sigma * np.sqrt(T)
+        if scale_log > 0:
+            z_p10 = (np.log(p10 / S0) - drift_log) / scale_log
+            z_p90 = (np.log(p90 / S0) - drift_log) / scale_log
+            dist_p10_std = abs(float(z_p10))
+            dist_p90_std = abs(float(z_p90))
+            raw_dist_p10_std = abs(float(np.log(p10 / S0) / scale_log))
+            raw_dist_p90_std = abs(float(np.log(p90 / S0) / scale_log))
+        else:
+            dist_p10_std = dist_p90_std = 1.2815515655446004
+            raw_dist_p10_std = raw_dist_p90_std = 1.2815515655446004
 
         # 5. Calcular volatilidade implícita em cada nó
         skew_factor = max(0.01, abs(skew_log) * 0.5)
@@ -405,19 +455,32 @@ class FinancialEngine:
 
         all_vols = np.clip(all_vols, sigma * 0.5, sigma * 2.0)
 
-        # 7. Validação de coerência
-        expected_dist = 1.28
-        tolerance = 0.20
+        # 7. Validação de coerência do gerador GBM. A tolerância considera
+        # o erro amostral do quantil empírico; não depende do preço nominal do ativo.
+        expected_dist = float(abs(norm.ppf(0.10)))
+        phi_q = float(norm.pdf(expected_dist))
+        quantile_se = float(np.sqrt(0.10 * 0.90 / max(int(n_sims), 1)) / phi_q)
+        tolerance = max(0.08, 3.0 * quantile_se)
+        p10_ok = abs(dist_p10_std - expected_dist) <= tolerance
+        p90_ok = abs(dist_p90_std - expected_dist) <= tolerance
 
         coherence = {
-            "p10_std_distance": round(dist_p10_std, 2),
-            "p90_std_distance": round(dist_p90_std, 2),
-            "expected_distance": expected_dist,
-            "p10_coherent": abs(dist_p10_std - expected_dist) < tolerance,
-            "p90_coherent": abs(dist_p90_std - expected_dist) < tolerance,
-            "overall_coherent": (abs(dist_p10_std - expected_dist) < tolerance and
-                                abs(dist_p90_std - expected_dist) < tolerance),
+            "p10_std_distance": round(dist_p10_std, 4),
+            "p90_std_distance": round(dist_p90_std, 4),
+            "raw_p10_std_distance": round(raw_dist_p10_std, 4),
+            "raw_p90_std_distance": round(raw_dist_p90_std, 4),
+            "expected_distance": round(expected_dist, 4),
+            "tolerance": round(tolerance, 4),
+            "quantile_se": round(quantile_se, 4),
+            "p10_coherent": p10_ok,
+            "p90_coherent": p90_ok,
+            "overall_coherent": p10_ok and p90_ok,
             "skewness": round(skew_log, 4),
+            "diagnosis": (
+                "GBM coerente após centralização pelo drift"
+                if p10_ok and p90_ok
+                else "Distribuição simulada diverge do GBM configurado; revisar inputs/amostra"
+            ),
         }
 
         return {

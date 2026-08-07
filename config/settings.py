@@ -1,6 +1,6 @@
 """Configurações globais do projeto COE / POF."""
 
-TAXA_LIVRE_RISCO_GLOBAL: float = 0.144  # 14.4% a.a. (CDI/DI padrão B3)
+TAXA_LIVRE_RISCO_GLOBAL: float = 0.0  # sem fallback: preenchida após consulta obrigatória ao BCB
 
 APP_NAME = "COE / POF — Gestor Profissional de Estruturas de Opções"
 APP_VERSION = "3.1-modular"

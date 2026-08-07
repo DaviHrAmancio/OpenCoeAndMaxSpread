@@ -590,12 +590,18 @@ class InstitutionalPDFExporter:
 
     def _benchmark_values(self):
         du = self._du(); T = self._T(); s = self.s
-        cdi_periodo = (1 + getattr(s, "cdi_aa", 0)) ** T - 1 if T > 0 else 0
+        cdi_aa = getattr(s, "cdi_aa", None)
+        ipca_mensal = getattr(s, "ipca_mensal", None)
+        if cdi_aa is None or ipca_mensal is None:
+            raise RuntimeError(
+                "CDI/IPCA obrigatórios não carregados; atualize os dados do BCB antes do PDF."
+            )
+        cdi_periodo = (1 + float(cdi_aa)) ** T - 1 if T > 0 else 0
         cdi_reais = getattr(s, "caixa_total", 0) * cdi_periodo
-        try:
-            ipca_periodo = self.market_client.get_ipca_projecao(du) if self.market_client else 0
-        except Exception:
-            ipca_periodo = (1 + getattr(s, "ipca_mensal", 0.0067)) ** (du/21 if du else 0) - 1
+        if self.market_client:
+            ipca_periodo = self.market_client.get_ipca_projecao(du)
+        else:
+            ipca_periodo = (1 + float(ipca_mensal)) ** (du/21 if du else 0) - 1
         ipca_reais = getattr(s, "caixa_total", 0) * ipca_periodo
         ret_caixa = self._aloc_real().get("caixa_ajustado", getattr(s, "caixa_alocado", 0)) * ((1 + getattr(s, "taxa_prefixada", 0)) ** T - 1) if T > 0 else 0
         ret_total = ret_caixa + self._premio_liq()

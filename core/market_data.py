@@ -1,7 +1,16 @@
 """Cliente de dados de mercado. Mantém o nome BrapiClient por compatibilidade, mas usa Yahoo Finance/BCB."""
 
 from datetime import datetime, timedelta
+from threading import Lock, RLock
+from time import monotonic
 import requests
+
+from core.execution_guard import DuplicateEventGuard
+
+
+class MarketDataUnavailableError(RuntimeError):
+    """Dados obrigatórios do BCB não puderam ser obtidos."""
+
 
 class BrapiClient:
     """
@@ -78,151 +87,152 @@ class BrapiClient:
             }]
         }
 
-    # Timestamp da última atualização do CDI (exibido no header)
+    # Cache em memória: reinicia a cada processo/sessão e expira em 20 min.
+    CACHE_TTL_SECONDS = 20 * 60
+    ERROR_TTL_SECONDS = 30
+    _cache_lock = RLock()
+    _fetch_locks = {"cdi": Lock(), "ipca": Lock()}
+    _cache: dict[str, tuple[float, object]] = {}
+    _error_cache: dict[str, tuple[float, Exception]] = {}
+    _http_guard = DuplicateEventGuard(dedupe_window_seconds=2.0)
+
+    # Timestamps exibidos na UI.
     _cdi_timestamp: str = ""
+    _ipca_timestamp: str = ""
 
-    def _parse_taxa_bcb(self, valor_bruto: float) -> float:
-        """
-        Converte valor bruto retornado pela API do BCB para decimal anual.
+    @classmethod
+    def reset_cache(cls) -> None:
+        """Limpa cache e erros; usado por testes e retry explícito."""
+        with cls._cache_lock:
+            cls._cache.clear()
+            cls._error_cache.clear()
+            cls._cdi_timestamp = ""
+            cls._ipca_timestamp = ""
+        cls._http_guard.reset()
 
-        Regras de detecção automática:
-          • valor > 1.0  → está em % a.a. (ex: 14.50 → 0.1450)
-          • valor > 0.005 e <= 1.0 → já está em decimal (ex: 0.1450 → usa direto)
-          • valor <= 0.005 → provável taxa diária em decimal; anualizar via base 252
-        """
-        print(f"[BCB API raw] valor_bruto = {valor_bruto}")
-        if valor_bruto > 1.0:
-            # retornou 14.50 (percentual a.a.) → dividir por 100
-            return valor_bruto / 100.0
-        elif valor_bruto > 0.005:
-            # retornou 0.1450 (decimal a.a.) → usar direto
-            return valor_bruto
-        else:
-            # retornou valor diário muito pequeno (ex: 0.000537) → anualizar
-            return (1 + valor_bruto) ** 252 - 1
+    @classmethod
+    def _cache_get(cls, key: str):
+        now = monotonic()
+        with cls._cache_lock:
+            item = cls._cache.get(key)
+            if item is not None:
+                expires_at, value = item
+                if now < expires_at:
+                    print(f"[MARKET CACHE HIT] {key}")
+                    return value
+                cls._cache.pop(key, None)
+            err_item = cls._error_cache.get(key)
+            if err_item is not None:
+                expires_at, error = err_item
+                if now < expires_at:
+                    print(f"[MARKET ERROR CACHE HIT] {key}: {error}")
+                    raise error
+                cls._error_cache.pop(key, None)
+        return None
 
-    def get_cdi_diario(self) -> float:
-        """
-        Busca taxa CDI/Selic via API pública do Banco Central do Brasil.
-        Tentativas em ordem:
-          1. BCB SGS série 4389 (CDI anualizado % a.a.)
-          2. BCB SGS série 4390 (CDI diário acumulado)
-          3. BCB SGS série 432  (Selic % a.a.)
-        Fallback: 14.50% a.a. (valor de mercado em 22/05/2026)
-        """
-        FALLBACK_CDI = 0.1450   # 14.50% a.a. — valor atual de mercado (mai/2026)
+    @classmethod
+    def _cache_set(cls, key: str, value) -> None:
+        with cls._cache_lock:
+            cls._cache[key] = (monotonic() + cls.CACHE_TTL_SECONDS, value)
+            cls._error_cache.pop(key, None)
+        print(f"[MARKET CACHE SET] {key} ttl={cls.CACHE_TTL_SECONDS}s")
 
-        tentativas = [
-            # (série, descrição)
-            ("4389", "CDI anualizado"),
-            ("4390", "CDI diário acumulado"),
-            ("432",  "Selic meta"),
-        ]
+    @classmethod
+    def _cache_error(cls, key: str, error: Exception) -> None:
+        with cls._cache_lock:
+            cls._error_cache[key] = (monotonic() + cls.ERROR_TTL_SECONDS, error)
 
-        for serie, desc in tentativas:
+    def _get_bcb_last(self, serie: str, description: str) -> tuple[float, str]:
+        url = (
+            f"https://api.bcb.gov.br/dados/serie/bcdata.sgs.{serie}"
+            f"/dados/ultimos/1?formato=json"
+        )
+        if not self._http_guard.allow("bcb_http", url):
+            raise RuntimeError(f"Chamada HTTP duplicada bloqueada para série {serie}")
+        print(f"[BCB REQUEST] série {serie} ({description})")
+        response = requests.get(url, timeout=10, headers=self.HEADERS)
+        response.raise_for_status()
+        items = response.json()
+        if not items or "valor" not in items[0]:
+            raise ValueError(f"BCB série {serie} retornou payload vazio/inválido")
+        return float(items[0]["valor"]), str(items[0].get("data", "data não informada"))
+
+    def get_cdi_diario(self, *, force_refresh: bool = False) -> float:
+        """Retorna o CDI anual da série BCB SGS 4389, sem fallback silencioso."""
+        if not force_refresh:
+            cached = self._cache_get("cdi_4389")
+            if cached is not None:
+                return float(cached)
+
+        with self._fetch_locks["cdi"]:
+            if not force_refresh:
+                cached = self._cache_get("cdi_4389")
+                if cached is not None:
+                    return float(cached)
             try:
-                url = (
-                    f"https://api.bcb.gov.br/dados/serie/bcdata.sgs.{serie}"
-                    f"/dados/ultimos/1?formato=json"
+                raw, data_ref = self._get_bcb_last("4389", "CDI anualizado")
+                taxa_aa = raw / 100.0
+                if not 0.01 <= taxa_aa <= 0.30:
+                    raise ValueError(
+                        f"CDI fora do intervalo de sanidade: {taxa_aa*100:.4f}% a.a."
+                    )
+                BrapiClient._cdi_timestamp = data_ref
+                self._cache_set("cdi_4389", taxa_aa)
+                print(
+                    f"[CDI OK] série 4389: {taxa_aa*100:.2f}% a.a. "
+                    f"(referência {data_ref})"
                 )
-                r = requests.get(url, timeout=10, headers=self.HEADERS)
-                r.raise_for_status()
-                items = r.json()
-                if items:
-                    valor_bruto = float(items[0]["valor"])
-                    taxa_aa = self._parse_taxa_bcb(valor_bruto)
-                    # Validação: CDI brasileiro deve estar entre 1% e 30% a.a.
-                    if 0.01 <= taxa_aa <= 0.30:
-                        BrapiClient._cdi_timestamp = datetime.now().strftime("%d/%m %H:%M")
-                        print(f"[CDI OK] série {serie} ({desc}): {taxa_aa*100:.2f}% a.a.")
-                        return taxa_aa
-                    else:
-                        print(f"[CDI FORA DO RANGE] série {serie}: {taxa_aa*100:.4f}% — ignorado")
+                return taxa_aa
             except Exception as ex:
-                print(f"[CDI ERRO] série {serie}: {ex}")
+                error = MarketDataUnavailableError(
+                    "Não foi possível obter CDI atual — verifique conexão. "
+                    f"Detalhe: {ex}"
+                )
+                self._cache_error("cdi_4389", error)
+                print(f"[CDI ERROR] {error}")
+                raise error from ex
 
-        # Fallback com aviso
-        print(f"[CDI FALLBACK] usando valor de referência {FALLBACK_CDI*100:.2f}% a.a.")
-        BrapiClient._cdi_timestamp = "⚠️ offline"
-        return FALLBACK_CDI
+    def get_ipca_mensal(self, *, force_refresh: bool = False) -> tuple[float, float]:
+        """Retorna IPCA mensal (433) e acumulado 12m (13522), ambos atuais."""
+        if not force_refresh:
+            cached = self._cache_get("ipca_433_13522")
+            if cached is not None:
+                return tuple(cached)
 
-    # Cache do IPCA mensal (evita chamadas repetidas)
-    _ipca_mensal_cache: float = 0.0067   # 0.67% (IBGE, mai/2026 — fallback inicial)
-    _ipca_aa_cache: float     = 0.0486   # ~4.86% a.a. projetado 2026
-
-    def get_ipca_mensal(self) -> tuple:
-        """
-        Busca o último IPCA mensal fechado (IBGE) via BCB SGS.
-        Tentativas em ordem:
-          1. Série 433  (IPCA mensal %)  — último dado fechado
-          2. Série 13522 (IPCA acumulado 12 meses %) — para projeção anual
-        Retorna (ipca_mensal_decimal, ipca_aa_decimal).
-        """
-        FALLBACK_MENSAL = 0.0067   # 0.67% am (IBGE — último fechado mai/2026)
-        FALLBACK_AA     = 0.0486   # ~4.86% a.a. projetado mercado 2026
-
-        ipca_mensal = FALLBACK_MENSAL
-        ipca_aa     = FALLBACK_AA
-
-        # 1. Série 433 — IPCA mensal (último valor)
-        try:
-            url433 = (
-                "https://api.bcb.gov.br/dados/serie/bcdata.sgs.433/dados/ultimos/1"
-                "?formato=json"
-            )
-            r = requests.get(url433, timeout=10, headers=self.HEADERS)
-            r.raise_for_status()
-            items = r.json()
-            if items:
-                val = float(items[0]["valor"]) / 100   # série 433 retorna % (ex: 0.67 → 0.0067)
-                if 0.0 <= val <= 0.05:   # 0% a 5% am é range válido para IPCA BR
-                    ipca_mensal = val
-                    print(f"[IPCA OK] série 433 (mensal): {val*100:.4f}% a.m.")
-        except Exception as ex:
-            print(f"[IPCA ERRO] série 433: {ex}")
-
-        # 2. Série 13522 — IPCA acumulado 12 meses (para projeção anual)
-        try:
-            url13522 = (
-                "https://api.bcb.gov.br/dados/serie/bcdata.sgs.13522/dados/ultimos/1"
-                "?formato=json"
-            )
-            r2 = requests.get(url13522, timeout=10, headers=self.HEADERS)
-            r2.raise_for_status()
-            items2 = r2.json()
-            if items2:
-                val2 = float(items2[0]["valor"]) / 100   # retorna % (ex: 4.86 → 0.0486)
-                if 0.0 <= val2 <= 0.30:
-                    ipca_aa = val2
-                    print(f"[IPCA OK] série 13522 (anual 12m): {val2*100:.2f}% a.a.")
-        except Exception as ex:
-            # Se série 13522 falhou, calcular do mensal
-            ipca_aa = (1 + ipca_mensal) ** 12 - 1
-            print(f"[IPCA FALLBACK anual] calculado do mensal: {ipca_aa*100:.2f}% a.a.")
-
-        BrapiClient._ipca_mensal_cache = ipca_mensal
-        BrapiClient._ipca_aa_cache     = ipca_aa
-        return ipca_mensal, ipca_aa
+        with self._fetch_locks["ipca"]:
+            if not force_refresh:
+                cached = self._cache_get("ipca_433_13522")
+                if cached is not None:
+                    return tuple(cached)
+            try:
+                raw_m, data_m = self._get_bcb_last("433", "IPCA mensal")
+                raw_aa, data_aa = self._get_bcb_last("13522", "IPCA acumulado 12 meses")
+                ipca_mensal = raw_m / 100.0
+                ipca_aa = raw_aa / 100.0
+                if not 0.0 <= ipca_mensal <= 0.05:
+                    raise ValueError(f"IPCA mensal fora do range: {raw_m:.4f}%")
+                if not 0.0 <= ipca_aa <= 0.30:
+                    raise ValueError(f"IPCA 12m fora do range: {raw_aa:.4f}%")
+                BrapiClient._ipca_timestamp = f"mensal {data_m}; 12m {data_aa}"
+                result = (ipca_mensal, ipca_aa)
+                self._cache_set("ipca_433_13522", result)
+                print(
+                    f"[IPCA OK] 433={ipca_mensal*100:.4f}% a.m. ({data_m}) | "
+                    f"13522={ipca_aa*100:.2f}% a.a. ({data_aa})"
+                )
+                return result
+            except Exception as ex:
+                error = MarketDataUnavailableError(
+                    "Não foi possível obter IPCA atual — verifique conexão. "
+                    f"Detalhe: {ex}"
+                )
+                self._cache_error("ipca_433_13522", error)
+                print(f"[IPCA ERROR] {error}")
+                raise error from ex
 
     def get_ipca_projecao(self, du_periodo: int) -> float:
-        """
-        Retorna IPCA acumulado no período (decimal) usando dados reais do IBGE/BCB.
-
-        Conversão correta:
-          IPCA mensal (0.67% am) → taxa por dia útil → acumula por DU do período
-          (1 + ipca_mensal)^(du_periodo/21) - 1
-
-        Retorna taxa acumulada no período, ex: 0.0060 = 0.60%.
-        """
-        FALLBACK_MENSAL = 0.0067
-        FALLBACK_AA     = 0.0486
-
-        try:
-            ipca_mensal, _ = self.get_ipca_mensal()
-        except Exception:
-            ipca_mensal = FALLBACK_MENSAL
-
-        # Acumular usando convenção mensal (21 d.u./mês)
+        """Acumula o IPCA mensal atual no período, sem fallback hardcoded."""
+        ipca_mensal, _ = self.get_ipca_mensal()
         meses_periodo = du_periodo / 21.0
         return (1 + ipca_mensal) ** meses_periodo - 1
 

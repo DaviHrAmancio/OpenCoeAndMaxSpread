@@ -1,0 +1,170 @@
+COE/POF v3.1 — VALIDATION LOG
+Generated: 2026-08-04
+
+=== UNIT/REGRESSION TESTS ===
+test_cdi_and_ipca_cache_avoid_duplicate_http_calls (test_regressions.MarketDataRegressionTests.test_cdi_and_ipca_cache_avoid_duplicate_http_calls) ... ok
+test_cdi_failure_raises_visible_error_instead_of_fallback (test_regressions.MarketDataRegressionTests.test_cdi_failure_raises_visible_error_instead_of_fallback) ... ok
+test_call_guard_accuses_second_mc_in_same_event (test_regressions.MonteCarloRegressionTests.test_call_guard_accuses_second_mc_in_same_event) ... ok
+test_coherence_is_price_scale_invariant_and_drift_centered (test_regressions.MonteCarloRegressionTests.test_coherence_is_price_scale_invariant_and_drift_centered) ... ok
+test_lagrange_reuses_same_paths_without_second_mc_call (test_regressions.MonteCarloRegressionTests.test_lagrange_reuses_same_paths_without_second_mc_call) ... ok
+test_local_rng_does_not_consume_numpy_global_rng (test_regressions.MonteCarloRegressionTests.test_local_rng_does_not_consume_numpy_global_rng) ... ok
+test_same_seed_same_inputs_are_bitwise_identical (test_regressions.MonteCarloRegressionTests.test_same_seed_same_inputs_are_bitwise_identical) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.669s
+
+OK
+[BCB REQUEST] série 4389 (CDI anualizado)
+[MARKET CACHE SET] cdi_4389 ttl=1200s
+[CDI OK] série 4389: 14.15% a.a. (referência 03/08/2026)
+[MARKET CACHE HIT] cdi_4389
+[BCB REQUEST] série 433 (IPCA mensal)
+[BCB REQUEST] série 13522 (IPCA acumulado 12 meses)
+[MARKET CACHE SET] ipca_433_13522 ttl=1200s
+[IPCA OK] 433=0.3200% a.m. (01/07/2026) | 13522=4.90% a.a. (01/07/2026)
+[MARKET CACHE HIT] ipca_433_13522
+[BCB REQUEST] série 4389 (CDI anualizado)
+[CDI ERROR] Não foi possível obter CDI atual — verifique conexão. Detalhe: offline
+[CALL GUARD] stage=monte_carlo event=duplicate-event count=1
+[CALL GUARD] stage=monte_carlo event=duplicate-event count=2
+[CALL GUARD] stage=monte_carlo event=unit-pipeline-1 count=1
+
+=== HEADLESS PIPELINE VERIFICATION (OFFLINE FIXTURE, EXPLICIT) ===
+========================================================================
+COE/POF v3.1 — VERIFICAÇÃO DE REGRESSÃO
+========================================================================
+[VERIFY MODE] fixture offline explícita; não é consulta ao vivo
+[BCB REQUEST] série 4389 (CDI anualizado)
+[MARKET CACHE SET] cdi_4389 ttl=1200s
+[CDI OK] série 4389: 14.15% a.a. (referência 03/08/2026)
+[BCB REQUEST] série 433 (IPCA mensal)
+[BCB REQUEST] série 13522 (IPCA acumulado 12 meses)
+[MARKET CACHE SET] ipca_433_13522 ttl=1200s
+[IPCA OK] 433=0.3200% a.m. (01/07/2026) | 13522=4.90% a.a. (01/07/2026)
+[MARKET CACHE HIT] cdi_4389
+[MARKET CACHE HIT] ipca_433_13522
+[MARKET VERIFIED] CDI=14.15% a.a. | IPCA=(0.0032, 0.049)
+[CALL GUARD] stage=monte_carlo event=verify-round-1 count=1
+[CALL GUARD] stage=monte_carlo event=verify-round-2 count=1
+[ROUND 1] P10=R$45.67077339 P50=R$60.10971507 P90=R$78.82541781 fingerprint=947d7d034816668b
+[ROUND 2] P10=R$45.67077339 P50=R$60.10971507 P90=R$78.82541781 fingerprint=947d7d034816668b
+[REPRO EXACT] True
+[MC CALL COUNT round-1] 1
+[MC CALL COUNT round-2] 1
+========================================================================
+CURVA DE LAGRANGE — VALIDAÇÃO AUTOMÁTICA
+{'P10': 45.670773390236135, 'P50': 60.10971506859089, 'P90': 78.82541781066456}
+{'p10_std_distance': 1.3131, 'p90_std_distance': 1.2699, 'raw_p10_std_distance': 0.9404, 'raw_p90_std_distance': 1.6427, 'expected_distance': 1.2816, 'tolerance': 0.08, 'quantile_se': 0.0242, 'p10_coherent': True, 'p90_coherent': True, 'overall_coherent': True, 'skewness': np.float64(0.0232), 'diagnosis': 'GBM coerente após centralização pelo drift'}
+[S0=15.86] {'P10': 13.001946974854516, 'P50': 17.112548572749084, 'P90': 22.440695144087954} {'p10_std_distance': 1.3131, 'p90_std_distance': 1.2699, 'raw_p10_std_distance': 0.9404, 'raw_p90_std_distance': 1.6427, 'expected_distance': 1.2816, 'tolerance': 0.08, 'quantile_se': 0.0242, 'p10_coherent': True, 'p90_coherent': True, 'overall_coherent': True, 'skewness': np.float64(0.0232), 'diagnosis': 'GBM coerente após centralização pelo drift'}
+[VERIFY RESULT] PASS
+
+=== GUI STARTUP ATTEMPT IN REVIEW CONTAINER ===
+Traceback (most recent call last):
+  File "/mnt/data/coe_pof_work/coe_pof_patched/main.py", line 3, in <module>
+    from ui.main_window import AppMain
+  File "/mnt/data/coe_pof_work/coe_pof_patched/ui/main_window.py", line 21, in <module>
+    import customtkinter as ctk
+ModuleNotFoundError: No module named 'customtkinter'
+startup_exit_code=1
+Limitation: customtkinter is not installed in this review container.
+
+=== LIVE BCB ATTEMPT IN REVIEW CONTAINER ===
+========================================================================
+COE/POF v3.1 — VERIFICAÇÃO DE REGRESSÃO
+========================================================================
+[BCB REQUEST] série 4389 (CDI anualizado)
+[CDI ERROR] Não foi possível obter CDI atual — verifique conexão. Detalhe: HTTPSConnectionPool(host='api.bcb.gov.br', port=443): Max retries exceeded with url: /dados/serie/bcdata.sgs.4389/dados/ultimos/1?formato=json (Caused by NameResolutionError("HTTPSConnection(host='api.bcb.gov.br', port=443): Failed to resolve 'api.bcb.gov.br' ([Errno -3] Temporary failure in name resolution)"))
+Traceback (most recent call last):
+  File "/opt/pyvenv/lib/python3.13/site-packages/urllib3/connection.py", line 204, in _new_conn
+    sock = connection.create_connection(
+        (self._dns_host, self.port),
+    ...<2 lines>...
+        socket_options=self.socket_options,
+    )
+  File "/opt/pyvenv/lib/python3.13/site-packages/urllib3/util/connection.py", line 60, in create_connection
+    for res in socket.getaddrinfo(host, port, family, socket.SOCK_STREAM):
+               ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.13/socket.py", line 977, in getaddrinfo
+    for res in _socket.getaddrinfo(host, port, family, type, proto, flags):
+               ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+socket.gaierror: [Errno -3] Temporary failure in name resolution
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/opt/pyvenv/lib/python3.13/site-packages/urllib3/connectionpool.py", line 788, in urlopen
+    response = self._make_request(
+        conn,
+    ...<10 lines>...
+        **response_kw,
+    )
+  File "/opt/pyvenv/lib/python3.13/site-packages/urllib3/connectionpool.py", line 488, in _make_request
+    raise new_e
+  File "/opt/pyvenv/lib/python3.13/site-packages/urllib3/connectionpool.py", line 464, in _make_request
+    self._validate_conn(conn)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "/opt/pyvenv/lib/python3.13/site-packages/urllib3/connectionpool.py", line 1106, in _validate_conn
+    conn.connect()
+    ~~~~~~~~~~~~^^
+  File "/opt/pyvenv/lib/python3.13/site-packages/urllib3/connection.py", line 759, in connect
+    self.sock = sock = self._new_conn()
+                       ~~~~~~~~~~~~~~^^
+  File "/opt/pyvenv/lib/python3.13/site-packages/urllib3/connection.py", line 211, in _new_conn
+    raise NameResolutionError(self.host, self, e) from e
+urllib3.exceptions.NameResolutionError: HTTPSConnection(host='api.bcb.gov.br', port=443): Failed to resolve 'api.bcb.gov.br' ([Errno -3] Temporary failure in name resolution)
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/opt/pyvenv/lib/python3.13/site-packages/requests/adapters.py", line 644, in send
+    resp = conn.urlopen(
+        method=request.method,
+    ...<9 lines>...
+        chunked=chunked,
+    )
+  File "/opt/pyvenv/lib/python3.13/site-packages/urllib3/connectionpool.py", line 842, in urlopen
+    retries = retries.increment(
+        method, url, error=new_e, _pool=self, _stacktrace=sys.exc_info()[2]
+    )
+  File "/opt/pyvenv/lib/python3.13/site-packages/urllib3/util/retry.py", line 543, in increment
+    raise MaxRetryError(_pool, url, reason) from reason  # type: ignore[arg-type]
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+urllib3.exceptions.MaxRetryError: HTTPSConnectionPool(host='api.bcb.gov.br', port=443): Max retries exceeded with url: /dados/serie/bcdata.sgs.4389/dados/ultimos/1?formato=json (Caused by NameResolutionError("HTTPSConnection(host='api.bcb.gov.br', port=443): Failed to resolve 'api.bcb.gov.br' ([Errno -3] Temporary failure in name resolution)"))
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/mnt/data/coe_pof_work/coe_pof_patched/core/market_data.py", line 173, in get_cdi_diario
+    raw, data_ref = self._get_bcb_last("4389", "CDI anualizado")
+                    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data/coe_pof_work/coe_pof_patched/core/market_data.py", line 153, in _get_bcb_last
+    response = requests.get(url, timeout=10, headers=self.HEADERS)
+  File "/opt/pyvenv/lib/python3.13/site-packages/requests/api.py", line 73, in get
+    return request("get", url, params=params, **kwargs)
+  File "/opt/pyvenv/lib/python3.13/site-packages/requests/api.py", line 59, in request
+    return session.request(method=method, url=url, **kwargs)
+           ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/pyvenv/lib/python3.13/site-packages/requests/sessions.py", line 589, in request
+    resp = self.send(prep, **send_kwargs)
+  File "/opt/pyvenv/lib/python3.13/site-packages/requests/sessions.py", line 703, in send
+    r = adapter.send(request, **kwargs)
+  File "/opt/pyvenv/lib/python3.13/site-packages/requests/adapters.py", line 677, in send
+    raise ConnectionError(e, request=request)
+requests.exceptions.ConnectionError: HTTPSConnectionPool(host='api.bcb.gov.br', port=443): Max retries exceeded with url: /dados/serie/bcdata.sgs.4389/dados/ultimos/1?formato=json (Caused by NameResolutionError("HTTPSConnection(host='api.bcb.gov.br', port=443): Failed to resolve 'api.bcb.gov.br' ([Errno -3] Temporary failure in name resolution)"))
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/mnt/data/coe_pof_work/coe_pof_patched/tools/verify_v3_1_patch.py", line 132, in <module>
+    main()
+    ~~~~^^
+  File "/mnt/data/coe_pof_work/coe_pof_patched/tools/verify_v3_1_patch.py", line 90, in main
+    cdi, ipca = _load_market_data(args.offline_fixture)
+                ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data/coe_pof_work/coe_pof_patched/tools/verify_v3_1_patch.py", line 40, in _load_market_data
+    cdi = client.get_cdi_diario()
+  File "/mnt/data/coe_pof_work/coe_pof_patched/core/market_data.py", line 193, in get_cdi_diario
+    raise error from ex
+core.market_data.MarketDataUnavailableError: Não foi possível obter CDI atual — verifique conexão. Detalhe: HTTPSConnectionPool(host='api.bcb.gov.br', port=443): Max retries exceeded with url: /dados/serie/bcdata.sgs.4389/dados/ultimos/1?formato=json (Caused by NameResolutionError("HTTPSConnection(host='api.bcb.gov.br', port=443): Failed to resolve 'api.bcb.gov.br' ([Errno -3] Temporary failure in name resolution)"))
+live_verify_exit_code=1
+Limitation: external DNS is blocked in this review container.
